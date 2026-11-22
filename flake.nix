@@ -51,23 +51,21 @@
             lato
           ]
           ++ [ xits-font ];
+
+        ldLibraries = with pkgs; [
+          stdenv.cc.cc.lib
+          zlib
+          zstd
+          openssl
+          glib
+          libglvnd
+          libx11
+        ];
       in
       {
         devShells.default = pkgs.mkShell {
-          LD_LIBRARY_PATH =
-            with pkgs;
-            lib.makeLibraryPath [
-              stdenv.cc.cc
-              zlib
-              glib
-              libxcb
-              libglvnd
-            ];
-
           packages = pkgs.lib.flatten [
             (with pkgs; [
-              fontconfig
-              bun
               uv
               just
               (texlive.withPackages (
@@ -108,9 +106,10 @@
           '';
 
           env = {
-            FONTCONFIG_FILE = pkgs.makeFontsConf {
-              fontDirectories = fonts;
-            };
+            TYPST_FONT_PATHS = pkgs.lib.concatMapStringsSep ":" (f: "${f}/share/fonts") fonts;
+            UV_PYTHON_PREFERENCE = "only-managed";
+            NIX_LD = "${pkgs.stdenv.cc.bintools.dynamicLinker}";
+            NIX_LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath ldLibraries;
           };
         };
       }
