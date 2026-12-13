@@ -1,4 +1,4 @@
-"""Shared utilities: bounding-box helpers, image I/O, path operations."""
+"""Shared utilities: bounding-box helpers, board ID parsing, image I/O, and seeding."""
 
 from __future__ import annotations
 
@@ -8,12 +8,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from src.constants import BOARD_SEQ_DIGITS, DEFAULT_SEED
+
 
 @dataclass
 class BBox:
     """Normalized bounding box in YOLO format (center_x, center_y, w, h).
 
-    All coordinates are relative to image dimensions (0.0 – 1.0).
+    All coordinates are relative to image dimensions (0.0 - 1.0).
     """
 
     class_id: int
@@ -62,6 +64,25 @@ class BBox:
         return self.w / self.h if self.h > 0 else 0.0
 
 
+def parse_board_id(file_name: str | Path) -> tuple[str, int]:
+    """Parse physical board prefix and frame sequence index from a dataset image name.
+
+    Handles both raw names (e.g., ``100000001.jpg``) and augmented stems with suffixes
+    (e.g., ``100000001_augbal_12.jpg``). Raises ``ValueError`` when the stem does not
+    follow the numeric board+sequence acquisition naming convention.
+    """
+    stem = Path(file_name).stem
+    base_token = stem.split("_", 1)[0]
+    if not base_token.isdigit() or len(base_token) <= BOARD_SEQ_DIGITS:
+        raise ValueError(
+            f"Cannot parse board_id and seq_idx from {file_name!r}: expected numeric prefix "
+            f"longer than {BOARD_SEQ_DIGITS} digits, got {base_token!r}"
+        )
+    board_id = base_token[:-BOARD_SEQ_DIGITS]
+    seq_idx = int(base_token[-BOARD_SEQ_DIGITS:])
+    return board_id, seq_idx
+
+
 def read_image(path: Path | str, *, color: bool = True) -> np.ndarray:
     """Read an image from disk.
 
@@ -91,12 +112,15 @@ def read_yolo_labels(label_path: Path | str) -> list[BBox]:
     bboxes: list[BBox] = []
     path = Path(label_path)
     if not path.exists():
-        return bboxes
-    with open(path) as f:
-        for line in f:
-            parts = line.strip().split()
-            if len(parts) < 5:
+        raise FileNotFoundError(f"YOLO label file not found: {path}")
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, start=1):
+            stripped = line.strip()
+            if not stripped:
                 continue
+            parts = stripped.split()
+            if len(parts) < 5:
+                raise ValueError(f"Malformed YOLO label at {path}:{lineno}: {stripped!r}")
             class_id = int(parts[0])
             cx, cy, w, h = map(float, parts[1:5])
             conf = float(parts[5]) if len(parts) > 5 else None
@@ -107,7 +131,7 @@ def read_yolo_labels(label_path: Path | str) -> list[BBox]:
 def write_yolo_labels(label_path: Path | str, bboxes: list[BBox]) -> None:
     """Write bboxes to a YOLO-format .txt label file."""
     Path(label_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(label_path, "w") as f:
+    with open(label_path, "w", encoding="utf-8") as f:
         for b in bboxes:
             line = f"{b.class_id} {b.cx:.6f} {b.cy:.6f} {b.w:.6f} {b.h:.6f}"
             if b.confidence is not None:
@@ -123,7 +147,7 @@ def ensure_dir(path: Path | str) -> Path:
 
 
 def resolve_labels_dir(input_dir: Path) -> Path:
-    """Return the labels directory if it exists, falling back to input_dir."""
+    """Return the labels directory inside ``input_dir``."""
     labels_dir = input_dir / "labels"
     if labels_dir.exists():
         return labels_dir
@@ -131,19 +155,14 @@ def resolve_labels_dir(input_dir: Path) -> Path:
     for d in bbox_dirs:
         if d.is_dir():
             return d
-    return input_dir
+    raise FileNotFoundError(f"No labels directory found inside {input_dir}")
 
 
 def find_image_label_pairs(input_dir: Path) -> list[tuple[Path, Path]]:
     """Find all (image_path, label_path) pairs in a dataset.
 
-    Handles structured (images/, labels/), flat, or Kaggle-extracted layouts.
-
-    Args:
-        input_dir: Root dataset directory.
-
-    Returns:
-        Sorted list of ``(image_path, label_path)`` tuples.
+    Handles structured (images/, labels/) and Kaggle-extracted layouts.
+    Fails fast if any discovered image lacks a matching label file.
     """
     images_dir = input_dir / "images"
     from src.coco_utils import SUPPORTED_IMAGE_SUFFIXES
@@ -156,15 +175,20 @@ def find_image_label_pairs(input_dir: Path) -> list[tuple[Path, Path]]:
 
     txt_files = list(input_dir.rglob("*.txt"))
     label_map: dict[str, Path] = {f.stem: f for f in txt_files}
-    labels_dir = resolve_labels_dir(input_dir)
 
     pairs: list[tuple[Path, Path]] = []
+    missing_labels: list[str] = []
     for img_path in image_files:
         if img_path.stem in label_map:
-            label_path = label_map[img_path.stem]
+            pairs.append((img_path, label_map[img_path.stem]))
         else:
-            label_path = labels_dir / img_path.with_suffix(".txt").name
-        pairs.append((img_path, label_path))
+            missing_labels.append(img_path.name)
+
+    if missing_labels:
+        preview = ", ".join(missing_labels[:5])
+        raise FileNotFoundError(
+            f"Missing YOLO label files for {len(missing_labels)} images under {input_dir} (first 5: {preview})"
+        )
 
     return pairs
 
@@ -177,11 +201,7 @@ def get_default_device() -> str:
 
 
 def configure_torch_backend() -> None:
-    """Configure PyTorch CUDA and CuDNN backends for optimal performance.
-
-    Enables cudnn.benchmark, disables cudnn.deterministic, and enables
-    TF32 for matmul and cudnn if available.
-    """
+    """Configure PyTorch CUDA and CuDNN backends for optimal throughput."""
     import torch
 
     torch.backends.cudnn.benchmark = True
@@ -194,23 +214,13 @@ def configure_torch_backend() -> None:
         torch.backends.cudnn.allow_tf32 = True
 
 
-def seed_all(master_seed: int = 42) -> int:
-    """Seed Python, NumPy, and PyTorch RNGs from one master seed.
-
-    Stream map (fixed ids keep stage draws decorrelated): split tie-breaks use
-    ``seed * 31 + 0``, split majority-drop uses ``seed * 31 + 1``, non-stratified
-    splits use ``seed * 31 + 2``, ``max_images`` sampling uses
-    ``default_rng([sample_seed, 7])``, and s2 augmentation draws share the
-    seeded legacy NumPy stream. cudnn benchmark and TF32 stay enabled for
-    speed, so residual run-to-run jitter remains and is disclosed, not eliminated.
-    """
+def seed_all(master_seed: int = DEFAULT_SEED) -> int:
+    """Seed Python, NumPy, and PyTorch RNGs from one explicit seed."""
     import random
 
     import torch
 
-    from src.constants import DEFAULT_SEED
-
-    seed = master_seed if master_seed is not None else DEFAULT_SEED
+    seed = int(master_seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)

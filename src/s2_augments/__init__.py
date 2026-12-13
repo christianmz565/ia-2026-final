@@ -1,15 +1,15 @@
-"""s2_augments — Data augmentation methods for object detection."""
+"""s2_augments — Controlled data augmentation methods for object detection."""
 
 from src.s2_augments.augmentations import (
     AlbumentationsBalancedAugmentor,
-    BoxAugLibcomAugmentor,
-    BoxAugStandardAugmentor,
+    BoxAugNaiveAugmentor,
+    BoxAugPctNetAugmentor,
 )
 from src.s2_augments.base import Augmentor
 
 __all__ = [
-    "Augmentor",
     "AlbumentationsBalancedAugmentor",
-    "BoxAugStandardAugmentor",
-    "BoxAugLibcomAugmentor",
+    "Augmentor",
+    "BoxAugNaiveAugmentor",
+    "BoxAugPctNetAugmentor",
 ]

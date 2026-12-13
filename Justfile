@@ -24,6 +24,23 @@ analysis +FLAGS:
 predict +FLAGS:
     uv run python -m src.s6_predict.pipeline {{ FLAGS }}
 
+# --- Tier 3 Revision Targets (run on RTX 5070 Ti GPU host) ---
+
+revision-smoke:
+    uv run python -m src \
+      --s3_train seeds=42 augments=baseline,boxaug_pctnet cascade_rcnn.epochs=1 yolo26.epochs=1 rf_detr.epochs=1 \
+      --s4_evaluate seeds=42 augments=baseline,boxaug_pctnet eval.max_images=32
+
+revision-tier3:
+    uv run python -m src
+
+audit-legacy:
+    uv run python -m src.s1_prepare.audit \
+      --split-dir partials/s1_prepare_meta/split \
+      --images-root partials/s1_prepare/raw \
+      --output-path partials/s1_prepare_meta/leakage_audit_legacy.json \
+      --enforce-zero-leakage false
+
 figures:
     mkdir -p paper/figures/results
     find partials/s5_analysis/figures -maxdepth 1 -type f \( -name '*.png' -o -name '*.svg' \) -exec cp {} paper/figures/results/ \;
@@ -40,22 +57,8 @@ tables-export DPI="600":
       magick "paper/tables_exported/$stem.png" -density {{ DPI }} -units PixelsPerInch "paper/tables_exported/$stem.png"
     done
 
-paper:
-    typst compile paper/paper.typ
-
-paper-watch:
-    typst watch paper/paper.typ
-
 paper-latex:
     latexmk -pdf -cd -interaction=nonstopmode paper/latex/paper.tex
-
-paper-marked:
-    sed -i 's/\\showdiffs\(true\|false\)/\\showdiffstrue/' paper/latex/versioning.tex
-    just paper-latex
-
-paper-clean:
-    sed -i 's/\\showdiffs\(true\|false\)/\\showdiffsfalse/' paper/latex/versioning.tex
-    just paper-latex
 
 paper-diff REF="HEAD~1":
     git show {{ REF }}:paper/latex/paper.tex > paper/latex/.paper_old.tex
@@ -64,13 +67,11 @@ paper-diff REF="HEAD~1":
     rm -f paper/latex/.paper_old.tex
     latexmk -pdf -cd -interaction=nonstopmode paper/latex/paper-diff.tex
 
-report:
-    just figures
-    just paper
-    just bundle
-
 sync:
     uv sync
+
+test:
+    uv run pytest -v
 
 lint:
     uv run ruff check .
@@ -83,21 +84,3 @@ format:
 
 typecheck:
     uv run pyright
-
-bundle:
-    mkdir -p {{ out }}
-    7z a {{ out }}/paper.zip \
-      paper/latex/sn-jnl.cls \
-      paper/references.bib \
-      paper/paper.typ \
-      $(find paper/figures -type f \( -name '*.png' -o -name '*.jpg' -o -name '*.svg' \) | sort)
-    7z a {{ out }}/code.zip \
-      $(git ls-files --cached --others --exclude-standard src/) \
-      .python-version \
-      pyproject.toml \
-      uv.lock \
-      README.md \
-      flake.nix \
-      flake.lock \
-      $(git ls-files --cached --others --exclude-standard deps/)
-    echo "Done → {{ out }}"

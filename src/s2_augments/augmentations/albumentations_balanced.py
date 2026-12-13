@@ -271,9 +271,26 @@ class AlbumentationsBalancedAugmentor(AlbumentationsAugmentor):
                 if produced < target_aug_for_cls:
                     unmet_targets[cid] = target_aug_for_cls - produced
         from src.coco_utils import SUPPORTED_IMAGE_SUFFIXES
+        from src.s2_augments.augmentations.boxaug_common import write_augmentation_stats
 
         suffixes = tuple(SUPPORTED_IMAGE_SUFFIXES)
+        aug_files = sorted(
+            p.name for p in out_img_dir.iterdir() if "_augbal_" in p.stem and p.suffix.lower() in suffixes
+        )
         final_dataset_size = len([p for p in out_img_dir.iterdir() if p.suffix.lower() in suffixes])
+
+        write_augmentation_stats(
+            arm_name=self.name,
+            input_dir=src_dir,
+            output_dir=target_dir,
+            extra={
+                "compositing_operator": "full_image_albumentations_oversampling",
+                "decremented_majority_images": num_decrements,
+                "total_augmented_files": aug_counter,
+                "unmet_targets": {ID_TO_CLASS[cid]: short for cid, short in unmet_targets.items()},
+                "sample_modified_images": aug_files[:16],
+            },
+        )
 
         logger.info(
             "albumentations_balanced_complete",

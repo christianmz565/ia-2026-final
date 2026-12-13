@@ -1,20 +1,7 @@
 """Export individual high-quality 600 DPI figures with figure headers from Typst templates.
 
-Generates:
-    - figure1.typ / figure1.png: Defect class distribution (barchart_classes)
-    - figure2.typ / figure2.png: Examples of the eight defect classes (2x4 grid composite)
-    - figure3.typ / figure3.png: Five-stage experimental pipeline overview (pipeline)
-    - figure4.typ / figure4.png: mAP@0.5 performance matrix (aug_paradigm_map50_heatmap)
-    - figure5.typ / figure5.png: mAP@0.5:0.95 performance matrix (aug_paradigm_map50_95_heatmap)
-    - figure6.typ / figure6.png: Augmentation delta vs baseline (aug_delta_vs_baseline)
-    - figure7.typ / figure7.png: Heatmap of per-class AP@0.5 (per_class_ap_heatmap)
-    - figure8.typ / figure8.png: Heatmap of per-class AP@0.5:0.95 (per_class_ap50_95_heatmap)
-    - figure9.typ / figure9.png: Per-class recall with Bonferroni-corrected 95% CIs (per_class_recall_bonferroni)
-    - figure10.typ / figure10.png: Ground-truth-annotated representative instances (inference_panel)
-    - figure11.typ / figure11.png: Speed-accuracy trade-off (speed_accuracy_tradeoff)
-    - figure12.typ / figure12.png: Training convergence curves - mAP@0.5 (training_curves_map)
-    - figure13.typ / figure13.png: Training loss progression (training_curves_loss)
-    - figure14.typ / figure14.png: Training time comparison (training_time_comparison)
+Reads exact dataset counts directly from ``explore_stats.json`` (never hardcoded) and
+regenerates all Tier 3 figures from ``partials/s5_analysis/aggregated.json`` and sidecars.
 
 Usage:
     uv run python paper/figures_exported/export_figures.py [--dpi 600]
@@ -41,13 +28,20 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.constants import CLASS_DISPLAY_NAMES  # noqa: E402
+from src.constants import (  # noqa: E402
+    CLASS_DISPLAY_NAMES,
+    S1_OUTPUT,
+    S5_OUTPUT,
+    SIGNAL_ANALYSIS_FILENAME,
+    UNCERTAINTY_FILENAME,
+)
 from src.s5_analysis.figures import (  # noqa: E402
     _fig_aug_delta_vs_baseline,
     _fig_aug_paradigm_heatmap,
-    _fig_per_class_ap50_95_heatmap,
+    _fig_augmented_samples_grid,
+    _fig_contrast_snr_vs_ap,
+    _fig_paired_bootstrap_deltas,
     _fig_per_class_ap_heatmap,
-    _fig_per_class_recall_bonferroni,
     _fig_speed_accuracy_tradeoff,
     _fig_training_curves_loss,
     _fig_training_curves_map,
@@ -56,10 +50,9 @@ from src.s5_analysis.figures import (  # noqa: E402
 )
 
 FIGURES_EXPORTED_DIR = PROJECT_ROOT / "paper" / "figures_exported"
-RAW_FIGURES_DIR = FIGURES_EXPORTED_DIR / "raw"
 DATASET_FIGURES_DIR = PROJECT_ROOT / "paper" / "figures" / "dataset"
-METHODS_FIGURES_DIR = PROJECT_ROOT / "paper" / "figures" / "methods"
-AGGREGATED_JSON = PROJECT_ROOT / "last_run" / "s5_analysis_new" / "aggregated.json"
+DEFAULT_EXPLORE_STATS = S1_OUTPUT / "explore_stats.json"
+DEFAULT_AGGREGATED_JSON = S5_OUTPUT / "aggregated.json"
 
 PANEL_ORDER = [
     "Live_Knot",
@@ -97,12 +90,12 @@ FIGURE_TEMPLATES: dict[int, dict[str, str]] = {
         "content": '#align(center)[#image("/paper/figures/methods/pipeline.svg", width: 100%)]',
     },
     4: {
-        "title": r"Figure 4: mAP\@0.5 performance matrix intersecting three detection paradigms with four augmentation strategies",
-        "content": '#align(center)[#image("raw/figure4.png", width: 60%)]',
+        "title": r"Figure 4: mAP\@0.5 performance matrix (mean ± std across 3 seeds) intersecting three detection configurations with four augmentation strategies",
+        "content": '#align(center)[#image("raw/figure4.png", width: 65%)]',
     },
     5: {
-        "title": r"Figure 5: mAP\@0.5:0.95 performance matrix for the same 12 configurations",
-        "content": '#align(center)[#image("raw/figure5.png", width: 60%)]',
+        "title": r"Figure 5: mAP\@0.5:0.95 performance matrix (mean ± std across 3 seeds) for the same 12 configurations",
+        "content": '#align(center)[#image("raw/figure5.png", width: 65%)]',
     },
     6: {
         "title": r"Figure 6: Impact of augmentation strategies relative to baseline ($Delta$ mAP\@0.5)",
@@ -117,7 +110,7 @@ FIGURE_TEMPLATES: dict[int, dict[str, str]] = {
         "content": '#align(center)[#image("raw/figure8.png", width: 100%)]',
     },
     9: {
-        "title": "Figure 9: Per-class recall with Bonferroni-corrected simultaneous 95% family-wise confidence intervals for the best configuration of each paradigm",
+        "title": r"Figure 9: Paired board-cluster bootstrap 95% confidence intervals for augmentation impact ($Delta$ mAP\@0.5 vs. baseline)",
         "content": '#align(center)[#image("raw/figure9.png", width: 100%)]',
     },
     10: {
@@ -125,20 +118,28 @@ FIGURE_TEMPLATES: dict[int, dict[str, str]] = {
         "content": '#align(center)[#image("raw/figure10.png", width: 100%)]',
     },
     11: {
-        "title": r"Figure 11: Trade-off between inference speed (ms/image) and precision (mAP\@0.5)",
+        "title": r"Figure 11: Trade-off between warmed GPU inference latency (ms/image) and detection accuracy (mAP\@0.5)",
         "content": '#align(center)[#image("raw/figure11.png", width: 100%)]',
     },
     12: {
-        "title": r"Figure 12: mAP\@0.5 validation convergence curves during training",
+        "title": r"Figure 12: Validation convergence curves (mAP\@0.5, mean ± 1 SD across seeds)",
         "content": '#align(center)[#image("raw/figure12.png", width: 100%)]',
     },
     13: {
-        "title": "Figure 13: Training loss progression over epochs for all 12 configurations",
+        "title": "Figure 13: Framework-specific training loss progression over epochs (independent y-axes; not comparable across paradigms)",
         "content": '#align(center)[#image("raw/figure13.png", width: 100%)]',
     },
     14: {
-        "title": "Figure 14: Comparison of total training time per configuration",
+        "title": "Figure 14: Comparison of mean training time per seed across configurations",
         "content": '#align(center)[#image("raw/figure14.png", width: 100%)]',
+    },
+    15: {
+        "title": "Figure 15: Visual comparison of training samples across augmentation arms (identical paste coordinates for BoxAug Naive vs. BoxAug PCT-Net)",
+        "content": '#align(center)[#image("raw/figure15.png", width: 100%)]',
+    },
+    16: {
+        "title": r"Figure 16: Empirical foreground–background visual contrast (CIE Lab $Delta E_{76}$) vs. per-class AP\@0.5",
+        "content": '#align(center)[#image("raw/figure16.png", width: 100%)]',
     },
 }
 
@@ -155,20 +156,21 @@ def set_png_dpi_metadata(png_path: Path, dpi: int) -> None:
         print(f"Warning: could not set ImageMagick DPI metadata on {png_path}: {e}")
 
 
-def export_raw_figure1(raw_dir: Path, dpi: int) -> Path:
-    """Raw Figure 1: Defect class distribution barchart."""
+def export_raw_figure1(raw_dir: Path, explore_stats_path: Path, dpi: int) -> Path:
+    """Raw Figure 1: Exact defect class distribution barchart computed from ``explore_stats.json``."""
+    if not explore_stats_path.exists():
+        raise FileNotFoundError(f"explore_stats.json not found at {explore_stats_path}")
+    stats = json.loads(explore_stats_path.read_text(encoding="utf-8"))
+    class_counts: dict[str, int] = stats["class_counts"]
+    total = int(stats["total_annotations"])
+    if total <= 0:
+        raise ValueError(f"total_annotations must be positive in {explore_stats_path}, got {total}")
+
+    ordered = sorted(class_counts.items(), key=lambda kv: kv[1], reverse=True)
+    classes = [CLASS_DISPLAY_NAMES[raw_cls] for raw_cls, _ in ordered]
+    percentages = [round(100.0 * cnt / total, 1) for _, cnt in ordered]
+
     _setup_style()
-    classes = [
-        CLASS_DISPLAY_NAMES["Live_Knot"],
-        CLASS_DISPLAY_NAMES["Dead_Knot"],
-        CLASS_DISPLAY_NAMES["resin"],
-        CLASS_DISPLAY_NAMES["knot_with_crack"],
-        CLASS_DISPLAY_NAMES["Crack"],
-        CLASS_DISPLAY_NAMES["Marrow"],
-        CLASS_DISPLAY_NAMES["Quartzity"],
-        CLASS_DISPLAY_NAMES["Knot_missing"],
-    ]
-    percentages = [44.7, 32.5, 7.3, 5.8, 4.7, 2.3, 1.5, 1.2]
     data = pd.DataFrame({"Class": classes, "Percentage": percentages})
 
     fig, ax = plt.subplots(figsize=(7, 4))
@@ -197,7 +199,7 @@ def export_raw_figure1(raw_dir: Path, dpi: int) -> Path:
 
 
 def export_raw_figure10(raw_dir: Path, aggregated_path: Path, dpi: int) -> Path:
-    """Raw Figure 10: Ground-truth-annotated representative instances (inference_panel)."""
+    """Raw Figure 10: Ground-truth-annotated representative instances with best AP@0.5 per class."""
     cell_width = 1200
     header_height = 92
     divider = 8
@@ -222,8 +224,9 @@ def export_raw_figure10(raw_dir: Path, aggregated_path: Path, dpi: int) -> Path:
         return _load_font(16)
 
     payload = json.loads(aggregated_path.read_text(encoding="utf-8"))
+    rows = payload.get("summary_rows", payload.get("rows", []))
     best: dict[str, float] = {}
-    for row in payload.get("rows", []):
+    for row in rows:
         for cls, val in (row.get("per_class_ap") or {}).items():
             if val is not None and (cls not in best or float(val) > best[cls]):
                 best[cls] = float(val)
@@ -242,9 +245,9 @@ def export_raw_figure10(raw_dir: Path, aggregated_path: Path, dpi: int) -> Path:
             raise FileNotFoundError(f"Representative image not found: {img_path}")
         img = Image.open(img_path).convert("RGB")
         scale = cell_width / img.width
-        img = img.resize((cell_width, round(img.height * scale)), Image.LANCZOS)
+        img = img.resize((cell_width, round(img.height * scale)), Image.Resampling.LANCZOS)
 
-        header_text = f"{CLASS_DISPLAY_NAMES.get(raw, raw)} \u2014 AP@0.5 {best[raw]:.2f}"
+        header_text = f"{CLASS_DISPLAY_NAMES[raw]} \u2014 AP@0.5 {best[raw]:.2f}"
         if raw == easiest:
             header_text += " (easiest)"
         elif raw == hardest:
@@ -268,11 +271,7 @@ def export_raw_figure10(raw_dir: Path, aggregated_path: Path, dpi: int) -> Path:
         cells.append(cell)
 
     row_height = max(c.height for c in cells)
-    panel = Image.new(
-        "RGB",
-        (4 * cell_width + 3 * divider, 2 * row_height + divider),
-        (255, 255, 255),
-    )
+    panel = Image.new("RGB", (4 * cell_width + 3 * divider, 2 * row_height + divider), (255, 255, 255))
     for i, cell in enumerate(cells):
         row, col = divmod(i, 4)
         panel.paste(cell, (col * (cell_width + divider), row * (row_height + divider)))
@@ -311,35 +310,44 @@ def write_typst_file(fig_num: int, output_dir: Path, max_width: str = "174mm") -
     return typ_path
 
 
-def export_all_figures(output_dir: Path, dpi: int = 600, max_width: str = "174mm") -> list[Path]:
-    """Execute generation pipelines and export all figures in manuscript order with figure headers."""
-    if not AGGREGATED_JSON.exists():
-        raise FileNotFoundError(f"Aggregated JSON not found at {AGGREGATED_JSON}")
+def export_all_figures(
+    output_dir: Path,
+    aggregated_path: Path,
+    explore_stats_path: Path,
+    dpi: int = 600,
+    max_width: str = "174mm",
+) -> list[Path]:
+    """Generate and export all available manuscript figures at 600 DPI."""
+    if not aggregated_path.exists():
+        raise FileNotFoundError(f"Aggregated JSON not found at {aggregated_path}")
 
     raw_dir = output_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     _setup_style()
 
-    with open(AGGREGATED_JSON, encoding="utf-8") as f:
-        aggregated_data = json.load(f)
-
-    rows = aggregated_data.get("rows", [])
+    aggregated_data = json.loads(aggregated_path.read_text(encoding="utf-8"))
+    rows = aggregated_data.get("summary_rows", aggregated_data.get("rows", []))
     history = aggregated_data.get("history", {})
 
     temp_s5_dir = output_dir / ".tmp_s5"
     temp_s5_dir.mkdir(parents=True, exist_ok=True)
 
-    print("Generating raw Figure 1: barchart_classes...")
-    export_raw_figure1(raw_dir, dpi)
+    active_fig_nums = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]
 
-    print("Generating raw Figures 4 & 5: paradigm heatmaps...")
+    export_raw_figure1(raw_dir, explore_stats_path, dpi)
     _fig_aug_paradigm_heatmap(
-        rows, "mAP_50", "Augmentation x Paradigm (mAP@50)", "aug_paradigm_map50_heatmap", "YlGnBu", temp_s5_dir, dpi
+        rows,
+        "mAP_50",
+        "Augmentation × Paradigm (mAP@0.5, Mean ± SD)",
+        "aug_paradigm_map50_heatmap",
+        "YlGnBu",
+        temp_s5_dir,
+        dpi,
     )
     _fig_aug_paradigm_heatmap(
         rows,
         "mAP_50_95",
-        "Augmentation x Paradigm (mAP@50:95)",
+        "Augmentation × Paradigm (mAP@0.5:0.95, Mean ± SD)",
         "aug_paradigm_map50_95_heatmap",
         "YlOrRd",
         temp_s5_dir,
@@ -348,83 +356,95 @@ def export_all_figures(output_dir: Path, dpi: int = 600, max_width: str = "174mm
     shutil.copy2(temp_s5_dir / "aug_paradigm_map50_heatmap.png", raw_dir / "figure4.png")
     shutil.copy2(temp_s5_dir / "aug_paradigm_map50_95_heatmap.png", raw_dir / "figure5.png")
 
-    print("Generating raw Figure 6: aug delta vs baseline...")
     _fig_aug_delta_vs_baseline(rows, temp_s5_dir, dpi)
     shutil.copy2(temp_s5_dir / "aug_delta_vs_baseline.png", raw_dir / "figure6.png")
 
-    print("Generating raw Figure 7: per-class AP@0.5 heatmap...")
-    _fig_per_class_ap_heatmap(rows, temp_s5_dir, dpi)
+    _fig_per_class_ap_heatmap(
+        rows,
+        "per_class_ap",
+        "Per-Class Average Precision (AP@0.5) Heatmap",
+        "per_class_ap_heatmap",
+        "YlGnBu",
+        temp_s5_dir,
+        dpi,
+    )
     shutil.copy2(temp_s5_dir / "per_class_ap_heatmap.png", raw_dir / "figure7.png")
 
-    print("Generating raw Figure 8: per-class AP@0.5:0.95 heatmap...")
-    _fig_per_class_ap50_95_heatmap(rows, temp_s5_dir, dpi)
+    _fig_per_class_ap_heatmap(
+        rows,
+        "per_class_ap_50_95",
+        "Per-Class Average Precision (AP@0.5:0.95) Heatmap",
+        "per_class_ap50_95_heatmap",
+        "YlOrRd",
+        temp_s5_dir,
+        dpi,
+    )
     shutil.copy2(temp_s5_dir / "per_class_ap50_95_heatmap.png", raw_dir / "figure8.png")
 
-    print("Generating raw Figure 9: per-class recall with Bonferroni CIs...")
-    _fig_per_class_recall_bonferroni(temp_s5_dir, dpi)
-    shutil.copy2(temp_s5_dir / "per_class_recall_bonferroni.png", raw_dir / "figure9.png")
+    unc_path = aggregated_path.parent / UNCERTAINTY_FILENAME
+    if unc_path.exists():
+        _fig_paired_bootstrap_deltas(json.loads(unc_path.read_text(encoding="utf-8")), temp_s5_dir, dpi)
+        shutil.copy2(temp_s5_dir / "paired_bootstrap_deltas.png", raw_dir / "figure9.png")
+        active_fig_nums.append(9)
 
-    print("Generating raw Figure 10: inference panel...")
-    export_raw_figure10(raw_dir, AGGREGATED_JSON, dpi)
+    export_raw_figure10(raw_dir, aggregated_path, dpi)
 
-    print("Generating raw Figure 11: speed-accuracy tradeoff...")
     _fig_speed_accuracy_tradeoff(rows, temp_s5_dir, dpi)
     shutil.copy2(temp_s5_dir / "speed_accuracy_tradeoff.png", raw_dir / "figure11.png")
 
-    print("Generating raw Figure 12: training curves (mAP)...")
     _fig_training_curves_map(history, temp_s5_dir, dpi)
     shutil.copy2(temp_s5_dir / "training_curves_map.png", raw_dir / "figure12.png")
 
-    print("Generating raw Figure 13: training curves (loss)...")
     _fig_training_curves_loss(history, temp_s5_dir, dpi)
     shutil.copy2(temp_s5_dir / "training_curves_loss.png", raw_dir / "figure13.png")
 
-    print("Generating raw Figure 14: training time comparison...")
     _fig_training_time_comparison(rows, temp_s5_dir, dpi)
     shutil.copy2(temp_s5_dir / "training_time_comparison.png", raw_dir / "figure14.png")
 
-    # Clean up temporary s5 directory
+    aug_grid = _fig_augmented_samples_grid(temp_s5_dir, dpi)
+    if aug_grid:
+        shutil.copy2(temp_s5_dir / "augmented_samples_grid.png", raw_dir / "figure15.png")
+        active_fig_nums.append(15)
+
+    sig_path = aggregated_path.parent / SIGNAL_ANALYSIS_FILENAME
+    if sig_path.exists():
+        _fig_contrast_snr_vs_ap(json.loads(sig_path.read_text(encoding="utf-8")), rows, temp_s5_dir, dpi)
+        shutil.copy2(temp_s5_dir / "contrast_snr_vs_ap.png", raw_dir / "figure16.png")
+        active_fig_nums.append(16)
+
     shutil.rmtree(temp_s5_dir, ignore_errors=True)
 
-    # Compile each figure from its Typst template to produce the final image with header
     exported_images: list[Path] = []
-    for fig_num in range(1, 15):
+    for fig_num in sorted(active_fig_nums):
         typ_path = write_typst_file(fig_num, output_dir, max_width=max_width)
         png_out = output_dir / f"figure{fig_num}.png"
-        print(f"Compiling figure{fig_num}.typ -> figure{fig_num}.png with header at {dpi} PPI...")
         subprocess.run(
-            [
-                "typst",
-                "compile",
-                "--root",
-                str(PROJECT_ROOT),
-                "--ppi",
-                str(dpi),
-                str(typ_path),
-                str(png_out),
-            ],
+            ["typst", "compile", "--root", str(PROJECT_ROOT), "--ppi", str(dpi), str(typ_path), str(png_out)],
             check=True,
         )
         set_png_dpi_metadata(png_out, dpi)
         exported_images.append(png_out)
 
-    print(f"Successfully exported all 14 figures with headers to {output_dir} at {dpi} DPI.")
+    print(f"Successfully exported {len(exported_images)} figures to {output_dir} at {dpi} DPI.")
     return exported_images
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export individual 600 DPI figures with Typst headers.")
+    parser = argparse.ArgumentParser(description="Export 600 DPI publication figures from Tier 3 results.")
     parser.add_argument("--output-dir", type=Path, default=FIGURES_EXPORTED_DIR)
+    parser.add_argument("--aggregated", type=Path, default=DEFAULT_AGGREGATED_JSON)
+    parser.add_argument("--explore-stats", type=Path, default=DEFAULT_EXPLORE_STATS)
     parser.add_argument("--dpi", type=int, default=600)
-    parser.add_argument(
-        "--max-width",
-        type=str,
-        default="174mm",
-        help="Maximum content width for figures (default: 174mm).",
-    )
+    parser.add_argument("--max-width", type=str, default="174mm")
     args = parser.parse_args()
 
-    export_all_figures(output_dir=args.output_dir, dpi=args.dpi, max_width=args.max_width)
+    export_all_figures(
+        output_dir=args.output_dir,
+        aggregated_path=args.aggregated,
+        explore_stats_path=args.explore_stats,
+        dpi=args.dpi,
+        max_width=args.max_width,
+    )
 
 
 if __name__ == "__main__":

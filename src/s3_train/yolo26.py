@@ -1,7 +1,7 @@
 """YOLO26 training wrapper using Ultralytics.
 
-Supports automatic mixed precision (AMP FP16), tqdm progress bars,
-periodic metrics tracking with per-class mAP and epoch timing, and standardized artifact exporting.
+Supports automatic mixed precision (AMP FP16), RAM dataset caching, explicit
+multi-seed training, train-only effective-number class weights, and full provenance export.
 
 Standalone usage:
     uv run python -m src.s3_train.yolo26 [--data-dir PATH] [--epochs 100]
@@ -9,7 +9,6 @@ Standalone usage:
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -22,41 +21,39 @@ from src.caching import config_fingerprint, run_cached_step
 from src.config import YOLO26Config
 from src.constants import (
     CLASS_NAMES,
-    CLASS_WEIGHTS_LIST,
     S3_OUTPUT,
     SPLIT_DATASET,
     TEST_SPLIT,
     TRAIN_SPLIT,
     VALID_SPLIT,
 )
+from src.s1_prepare.class_weights import load_train_class_weights
 from src.s3_train.base import register_trainer
 from src.s3_train.common import (
+    count_train_images,
     create_epoch_pbar,
     format_per_class_map,
     save_epoch_history,
     save_summary_reports,
     setup_training_output_dir,
 )
-from src.utils import configure_torch_backend
+from src.utils import configure_torch_backend, seed_all
 
 logger = structlog.get_logger(__name__)
 
-YOLO_SAVE_PERIOD = 5
+YOLO26_FRAMEWORK_ONLINE_AUGMENTS: list[str] = [
+    "mosaic=1.0 (disabled during final 10 epochs via close_mosaic=10)",
+    "fliplr=0.5",
+    "hsv_h=0.015, hsv_s=0.7, hsv_v=0.4",
+    "translate=0.1, scale=0.5",
+    "erasing=0.4",
+    "copy_paste=0.0, mixup=0.0, cutmix=0.0",
+]
 
 
 def _ensure_yolo_data_yaml(data_dir: Path) -> Path:
-    """Ensure a valid dataset YAML file exists in data_dir for Ultralytics YOLO.
-
-    Args:
-        data_dir: Path to dataset split directory containing train/val folders.
-
-    Returns:
-        Path to data.yaml file.
-    """
+    """Ensure a valid dataset YAML file exists in data_dir for Ultralytics YOLO."""
     yaml_path = data_dir / "data.yaml"
-    if yaml_path.exists():
-        return yaml_path
-
     data_config = {
         "path": str(data_dir.resolve()),
         "train": f"{TRAIN_SPLIT}/images",
@@ -67,43 +64,33 @@ def _ensure_yolo_data_yaml(data_dir: Path) -> Path:
     yaml_path.parent.mkdir(parents=True, exist_ok=True)
     with open(yaml_path, "w", encoding="utf-8") as f:
         yaml.dump(data_config, f, default_flow_style=False)
-    logger.info("yolo26_data_yaml_created", path=str(yaml_path))
+    logger.info("yolo26_data_yaml_written", path=str(yaml_path))
     return yaml_path
 
 
 class YOLO26Trainer:
-    """Train YOLO26 model via Ultralytics API with AMP and tqdm logging."""
+    """Train YOLO26 model via Ultralytics API with AMP, RAM cache, and multi-seed support."""
 
     name = "yolo26"
 
     def __init__(self, config: YOLO26Config | None = None) -> None:
-        """Initialize YOLO26Trainer with configuration.
-
-        Args:
-            config: Optional YOLO26 training hyper-parameters.
-        """
         self.config = config or YOLO26Config()
 
     def train(self, config: YOLO26Config | None = None, force: bool = False) -> Path:
-        """Train YOLO26 model with mixed precision and save standardized outputs.
-
-        Args:
-            config: Optional configuration override.
-            force: If True, bypass cache and re-train.
-
-        Returns:
-            Path to best model weights (best.pt).
-        """
+        """Train YOLO26 model and save standardized outputs."""
         config = config or self.config
         configure_torch_backend()
+        seed_all(config.seed)
         data_dir = Path(config.data_dir) if config.data_dir else SPLIT_DATASET
         output_dir = Path(config.output_dir) if config.output_dir else S3_OUTPUT / "yolo26"
 
         def _do_train() -> Path:
             from ultralytics import YOLO
 
-            out_dir, checkpoints_dir = setup_training_output_dir(output_dir)
+            out_dir, _ = setup_training_output_dir(output_dir)
             data_yaml = _ensure_yolo_data_yaml(data_dir)
+            train_image_count = count_train_images(data_dir)
+            class_weights = load_train_class_weights(SPLIT_DATASET)
 
             model_variant = config.model_size
             if not model_variant:
@@ -118,6 +105,9 @@ class YOLO26Trainer:
                 imgsz=[config.target_height, config.target_width],
                 batch=config.batch,
                 lr0=config.lr0,
+                seed=config.seed,
+                workers=config.num_workers,
+                cache=config.cache,
                 device=config.device,
                 freeze_layer_count=config.freeze_layer_count,
                 amp=True,
@@ -133,8 +123,6 @@ class YOLO26Trainer:
             def on_fit_epoch_end(trainer: Any) -> None:
                 nonlocal epoch_start_time
                 if trainer.epoch >= config.epochs:
-                    # Post-training best-validation re-fires this event with epoch bumped
-                    # past the last trained epoch; the lib writes no checkpoint for it.
                     return
                 now = time.time()
                 epoch_duration = round(now - epoch_start_time, 2)
@@ -159,9 +147,7 @@ class YOLO26Trainer:
                         f"YOLO validator maps missing or short at epoch {epoch}: "
                         f"got {None if maps is None else len(maps)}, need {len(CLASS_NAMES)}"
                     )
-                raw_per_class: dict[str, float] = {}
-                for i, name in enumerate(CLASS_NAMES):
-                    raw_per_class[name] = float(maps[i])
+                raw_per_class = {name: float(maps[i]) for i, name in enumerate(CLASS_NAMES)}
                 val_per_class = format_per_class_map(raw_per_class)
 
                 epoch_data = {
@@ -176,17 +162,6 @@ class YOLO26Trainer:
                 history.append(epoch_data)
                 save_epoch_history(out_dir, history)
 
-                # Ultralytics counts 0-based: weights/epoch{N}.pt exists iff N % save_period == 0.
-                lib_epoch = trainer.epoch
-                if lib_epoch % YOLO_SAVE_PERIOD == 0 or epoch == config.epochs:
-                    ckpt_src = out_dir / "weights" / f"epoch{lib_epoch}.pt"
-                    if not ckpt_src.exists() and epoch == config.epochs:
-                        ckpt_src = out_dir / "weights" / "last.pt"
-                        logger.info("yolo26_final_checkpoint_fallback", fallback=str(ckpt_src), epoch=epoch)
-                    if not ckpt_src.exists():
-                        raise FileNotFoundError(f"Expected YOLO epoch checkpoint not found: {ckpt_src}")
-                    shutil.copy2(ckpt_src, checkpoints_dir / f"epoch_{epoch}.pt")
-
                 pbar.set_postfix(
                     {
                         "mAP50": f"{val_mAP_50:.3f}",
@@ -199,7 +174,7 @@ class YOLO26Trainer:
             model.add_callback("on_fit_epoch_end", on_fit_epoch_end)
 
             def on_pretrain_routine_end(trainer: Any) -> None:
-                weights_tensor = torch.tensor(CLASS_WEIGHTS_LIST, dtype=torch.float32)
+                weights_tensor = torch.tensor(class_weights, dtype=torch.float32)
                 trainer.model.class_weights = weights_tensor
                 if hasattr(trainer, "criterion") and hasattr(trainer.criterion, "class_weights"):
                     trainer.criterion.class_weights = weights_tensor.to(trainer.device).view(1, 1, -1)
@@ -215,32 +190,31 @@ class YOLO26Trainer:
                     "batch": config.batch,
                     "lr0": config.lr0,
                     "device": config.device,
+                    "seed": int(config.seed),
                     "project": str(out_dir.parent),
                     "name": out_dir.name,
                     "exist_ok": True,
                     "amp": config.device != "cpu" and torch.cuda.is_available(),
                     "patience": config.patience,
-                    "workers": 2,
+                    "workers": config.num_workers,
+                    "cache": config.cache,
                     "save": True,
-                    "save_period": YOLO_SAVE_PERIOD,
+                    "save_period": -1,
                     "verbose": False,
                 }
                 if config.freeze_layer_count is not None:
                     train_kwargs["freeze"] = config.freeze_layer_count
                 model.train(**train_kwargs)
-
             finally:
                 pbar.close()
 
             total_time = time.time() - start_time
-            # Fail closed: only the fitness-tracked best.pt may become the
-            # evaluated model. Falling back to last.pt would silently evaluate
-            # a non-best model while the report names the history argmax.
             best_weights = out_dir / "weights" / "best.pt"
             if not best_weights.exists() or best_weights.stat().st_size == 0:
                 present = sorted(p.name for p in (out_dir / "weights").glob("*.pt"))
                 raise FileNotFoundError(
-                    f"YOLO26 training completed, but fitness-tracked best.pt is missing in {out_dir} (present: {present})"
+                    f"YOLO26 training completed, but fitness-tracked best.pt is missing in {out_dir} "
+                    f"(present: {present})"
                 )
 
             save_summary_reports(
@@ -250,6 +224,12 @@ class YOLO26Trainer:
                 target_epochs=config.epochs,
                 history=history,
                 best_checkpoint=best_weights,
+                seed=config.seed,
+                train_image_count=train_image_count,
+                batch_size=config.batch,
+                checkpoint_selection_rule="Ultralytics validation fitness (0.1 * mAP@0.5 + 0.9 * mAP@0.5:0.95)",
+                framework_online_augmentations=YOLO26_FRAMEWORK_ONLINE_AUGMENTS,
+                extra_metadata={"cache_mode": config.cache, "class_weights": class_weights},
             )
 
             logger.info("yolo26_train_complete", checkpoint=str(out_dir / "best.pt"))
@@ -257,23 +237,15 @@ class YOLO26Trainer:
 
         return run_cached_step(
             step_name="train_yolo26",
-            target_path=output_dir,
+            target_path=output_dir / "summary_report.json",
             fn=_do_train,
             force=force,
+            loader=lambda p: p.parent / "best.pt",
             fingerprint=config_fingerprint(config),
         )
 
     def export(self, checkpoint: Path, output_dir: Path, format: str = "onnx") -> Path:
-        """Export YOLO26 model weights to target format.
-
-        Args:
-            checkpoint: Path to trained ``.pt`` weights.
-            output_dir: Where to save exported model file.
-            format: Target format (onnx, torchscript, engine).
-
-        Returns:
-            Path to exported model.
-        """
+        """Export YOLO26 model weights to target format."""
         from ultralytics import YOLO
 
         output_dir.mkdir(parents=True, exist_ok=True)

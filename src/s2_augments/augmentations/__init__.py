@@ -5,19 +5,19 @@ from src.s2_augments.augmentations.albumentations_balanced import (
     AlbumentationsBalancedConfig,
 )
 from src.s2_augments.augmentations.boxaug_libcom import (
-    BoxAugLibcomAugmentor,
-    BoxAugLibcomConfig,
+    BoxAugPctNetAugmentor,
+    BoxAugPctNetConfig,
 )
 from src.s2_augments.augmentations.boxaug_standard import (
-    BoxAugStandardAugmentor,
-    BoxAugStandardConfig,
+    BoxAugNaiveAugmentor,
+    BoxAugNaiveConfig,
 )
 
 __all__ = [
     "AlbumentationsBalancedAugmentor",
     "AlbumentationsBalancedConfig",
-    "BoxAugStandardAugmentor",
-    "BoxAugStandardConfig",
-    "BoxAugLibcomAugmentor",
-    "BoxAugLibcomConfig",
+    "BoxAugNaiveAugmentor",
+    "BoxAugNaiveConfig",
+    "BoxAugPctNetAugmentor",
+    "BoxAugPctNetConfig",
 ]

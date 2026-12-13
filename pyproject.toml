@@ -91,10 +91,15 @@ indent-style = "space"
 [dependency-groups]
 dev = [
     "pyright>=1.1.391",
+    "pytest>=8.3.0",
     "ruff>=0.15.22",
     "types-pyyaml>=6.0.12.20260518",
     "types-tqdm>=4.69.0.20260720",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 [tool.pyright]
 include = ["src"]

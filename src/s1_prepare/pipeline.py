@@ -1,4 +1,4 @@
-"""s1_prepare pipeline — runs download -> preprocess -> explore -> split -> convert_coco.
+"""s1_prepare pipeline — download -> preprocess -> explore -> board-grouped split -> COCO -> class weights -> audit.
 
 Standalone usage:
     uv run python -m src.s1_prepare.pipeline [--log-level INFO]
@@ -10,7 +10,18 @@ import structlog
 
 from src.caching import run_cached_step
 from src.config import S1Config
-from src.constants import PROCESSED_DATASET, RAW_DATASET, S1_OUTPUT, SPLIT_DATASET
+from src.constants import (
+    CLASS_WEIGHTS_FILENAME,
+    LEAKAGE_AUDIT_FILENAME,
+    PROCESSED_DATASET,
+    RAW_DATASET,
+    S1_OUTPUT,
+    SPLIT_DATASET,
+    SPLIT_MANIFEST_FILENAME,
+    TRAIN_SPLIT,
+)
+from src.s1_prepare.audit import audit_splits
+from src.s1_prepare.class_weights import compute_class_weights
 from src.s1_prepare.convert_coco import convert_coco_dataset
 from src.s1_prepare.download import download_dataset
 from src.s1_prepare.explore import explore_dataset
@@ -19,16 +30,11 @@ from src.s1_prepare.split import split_dataset
 
 logger = structlog.get_logger(__name__)
 
-STEPS = ["download", "preprocess", "explore", "split", "convert_coco"]
+STEPS = ["download", "preprocess", "explore", "split", "convert_coco", "class_weights", "audit"]
 
 
 def run_pipeline(config: S1Config | None = None, force: bool = False) -> None:
-    """Execute the full s1_prepare pipeline.
-
-    Args:
-        config: Section configuration. Uses defaults when ``None``.
-        force: If True, bypass cache and re-run all steps.
-    """
+    """Execute the full s1_prepare pipeline."""
     config = config or S1Config()
     logger.info("s1_pipeline_start", force=force)
 
@@ -55,15 +61,29 @@ def run_pipeline(config: S1Config | None = None, force: bool = False) -> None:
 
     run_cached_step(
         step_name="s1_split",
-        target_path=SPLIT_DATASET,
+        target_path=SPLIT_DATASET / SPLIT_MANIFEST_FILENAME,
         fn=lambda: split_dataset(config.split, input_dir=PROCESSED_DATASET, force=force),
         force=force,
     )
 
     run_cached_step(
         step_name="s1_convert_coco",
-        target_path=SPLIT_DATASET / "train" / "_annotations.coco.json",
+        target_path=SPLIT_DATASET / TRAIN_SPLIT / "_annotations.coco.json",
         fn=lambda: convert_coco_dataset(),
+        force=force,
+    )
+
+    run_cached_step(
+        step_name="s1_class_weights",
+        target_path=SPLIT_DATASET / CLASS_WEIGHTS_FILENAME,
+        fn=lambda: compute_class_weights(SPLIT_DATASET, split=TRAIN_SPLIT),
+        force=force,
+    )
+
+    run_cached_step(
+        step_name="s1_audit",
+        target_path=SPLIT_DATASET / LEAKAGE_AUDIT_FILENAME,
+        fn=lambda: audit_splits(SPLIT_DATASET, enforce_zero_leakage=True),
         force=force,
     )
 

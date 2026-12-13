@@ -9,7 +9,6 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-import kagglehub
 import structlog
 
 from src.caching import config_fingerprint, run_cached_step
@@ -39,6 +38,8 @@ def download_dataset(config: DownloadConfig | None = None) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
 
         logger.info("downloading_dataset", kaggle_slug=config.kaggle_dataset)
+        import kagglehub
+
         downloaded_dir = kagglehub.dataset_download(config.kaggle_dataset)
         shutil.copytree(downloaded_dir, target)
         logger.info("download_complete", path=str(target))

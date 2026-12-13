@@ -1,17 +1,17 @@
 """Cascade R-CNN training wrapper using MMDetection.
 
-Supports automatic mixed precision (AMP FP16), tqdm progress bars,
-periodic metrics tracking with per-class mAP and epoch timing, and standardized artifact exporting.
+Supports automatic mixed precision (AMP FP16), explicit multi-seed training,
+converged 2x scheduling (24 epochs), train-only effective-number class weights,
+and standardized provenance reporting.
 
 Standalone usage:
-    uv run python -m src.s3_train.cascade_rcnn [--data-dir PATH] [--epochs 12]
+    uv run python -m src.s3_train.cascade_rcnn [--data-dir PATH] [--epochs 24]
 """
 
 from __future__ import annotations
 
 import math
 import pathlib
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -25,23 +25,28 @@ from src.caching import config_fingerprint, run_cached_step
 from src.config import CascadeRCNNConfig
 from src.constants import (
     CLASS_NAMES,
-    CLASS_WEIGHTS_LIST,
     DEFAULT_EARLY_STOP_MIN_DELTA,
     S3_OUTPUT,
     SPLIT_DATASET,
 )
+from src.s1_prepare.class_weights import load_train_class_weights
 from src.s1_prepare.convert_coco import convert_split
 from src.s3_train.base import register_trainer
 from src.s3_train.common import (
+    count_train_images,
     create_epoch_pbar,
     format_per_class_map,
     save_epoch_history,
     save_summary_reports,
     setup_training_output_dir,
 )
-from src.utils import configure_torch_backend
+from src.utils import configure_torch_backend, seed_all
 
 logger = structlog.get_logger(__name__)
+
+CASCADE_FRAMEWORK_ONLINE_AUGMENTS: list[str] = [
+    "RandomFlip(prob=0.5, direction=horizontal)",
+]
 
 
 def _ensure_mmdet_setup() -> None:
@@ -55,21 +60,16 @@ def _ensure_mmdet_setup() -> None:
 
 
 class EpochMetricsHook(Hook):
-    """Module-level MMEngine hook to record epoch-level metrics and save progress.
-
-    Initialized with shared mutable state so the training loop can read timing data.
-    """
+    """Module-level MMEngine hook to record epoch-level metrics and timing."""
 
     def __init__(
         self,
         out_dir: Path,
-        checkpoints_dir: Path,
         history: list[dict[str, Any]],
         shared_state: dict[str, Any],
         pbar: Any,
     ) -> None:
         self.out_dir = out_dir
-        self.checkpoints_dir = checkpoints_dir
         self.history = history
         self.shared_state = shared_state
         self.pbar = pbar
@@ -122,11 +122,6 @@ class EpochMetricsHook(Hook):
         self.history.append(epoch_data)
         save_epoch_history(self.out_dir, self.history)
 
-        expected_ckpt = self.out_dir / f"epoch_{epoch}.pth"
-        if not expected_ckpt.exists():
-            raise FileNotFoundError(f"Expected epoch checkpoint not found: {expected_ckpt}")
-        shutil.copy2(expected_ckpt, self.checkpoints_dir / f"epoch_{epoch}.pth")
-
         self.pbar.set_postfix(
             {
                 "mAP50": f"{mAP_50:.3f}",
@@ -138,11 +133,7 @@ class EpochMetricsHook(Hook):
 
 
 def _get_cascade_rcnn_default_config() -> Path:
-    """Locate default Cascade R-CNN configuration file inside installed mmdet package.
-
-    Returns:
-        Path to default cascade-rcnn_r50_fpn_1x_coco.py config file.
-    """
+    """Locate default Cascade R-CNN configuration file inside installed mmdet package."""
     _ensure_mmdet_setup()
     import mmdet
 
@@ -157,32 +148,29 @@ def _get_cascade_rcnn_default_config() -> Path:
     return cfg_file
 
 
+def _compute_multistep_milestones(epochs: int) -> list[int]:
+    """Compute strictly increasing MultiStepLR milestones scaled to ``epochs``."""
+    if epochs <= 2:
+        return [epochs]
+    step_1 = max(1, min(epochs - 2, int(round(epochs * (16 / 24)))))
+    step_2 = max(step_1 + 1, min(epochs - 1, int(round(epochs * (22 / 24)))))
+    return [step_1, step_2]
+
+
 class CascadeRCNNTrainer:
-    """Train Cascade R-CNN model via MMDetection API with AMP and tqdm progress logging."""
+    """Train Cascade R-CNN model via MMDetection API with AMP and standardized reporting."""
 
     name = "cascade_rcnn"
 
     def __init__(self, config: CascadeRCNNConfig | None = None) -> None:
-        """Initialize CascadeRCNNTrainer with configuration.
-
-        Args:
-            config: Optional Cascade R-CNN training hyper-parameters.
-        """
         self.config = config or CascadeRCNNConfig()
 
     def train(self, config: CascadeRCNNConfig | None = None, force: bool = False) -> Path:
-        """Train Cascade R-CNN model with mixed precision and save standardized outputs.
-
-        Args:
-            config: Optional configuration override.
-            force: If True, bypass cache and re-train.
-
-        Returns:
-            Path to best checkpoint (best.pt).
-        """
+        """Train Cascade R-CNN model and save standardized outputs."""
         _ensure_mmdet_setup()
         configure_torch_backend()
         config = config or self.config
+        seed_all(config.seed)
 
         data_dir = Path(config.data_dir) if config.data_dir else SPLIT_DATASET
         output_dir = Path(config.output_dir) if config.output_dir else S3_OUTPUT / "cascade_rcnn"
@@ -191,8 +179,10 @@ class CascadeRCNNTrainer:
         convert_split(data_dir, "valid")
 
         def _do_train() -> Path:
-            out_dir, checkpoints_dir = setup_training_output_dir(output_dir)
+            out_dir, _ = setup_training_output_dir(output_dir)
             val_coco = data_dir / "valid" / "_annotations.coco.json"
+            train_image_count = count_train_images(data_dir)
+            class_weights = load_train_class_weights(SPLIT_DATASET)
 
             logger.info(
                 "cascade_rcnn_train_start",
@@ -201,6 +191,8 @@ class CascadeRCNNTrainer:
                 epochs=config.epochs,
                 batch_size=config.batch_size,
                 lr=config.lr,
+                seed=config.seed,
+                num_workers=config.num_workers,
                 device=config.device,
                 amp=True,
             )
@@ -216,9 +208,10 @@ class CascadeRCNNTrainer:
                 cfg_path = _get_cascade_rcnn_default_config()
 
             cfg = Config.fromfile(str(cfg_path))
+            cfg.randomness = {"seed": int(config.seed), "deterministic": False}
 
             num_classes = len(CLASS_NAMES)
-            full_class_weights = list(CLASS_WEIGHTS_LIST) + [1.0]
+            full_class_weights = list(class_weights) + [1.0]
             if hasattr(cfg.model, "roi_head") and hasattr(cfg.model.roi_head, "bbox_head"):
                 bbox_heads = cfg.model.roi_head.bbox_head
                 heads = bbox_heads if isinstance(bbox_heads, list) else [bbox_heads]
@@ -227,7 +220,6 @@ class CascadeRCNNTrainer:
                     if hasattr(head, "loss_cls"):
                         head.loss_cls.class_weight = full_class_weights
 
-            # Standardize rectangular resolution (960, 384) preserving aspect ratio
             target_scale = (config.target_width, config.target_height)
             if hasattr(cfg, "train_pipeline"):
                 for step in cfg.train_pipeline:
@@ -240,14 +232,15 @@ class CascadeRCNNTrainer:
                         step["scale"] = target_scale
                         step["keep_ratio"] = True
 
+            persistent = config.num_workers > 0
             cfg.train_dataloader.dataset.type = "CocoDataset"
             cfg.train_dataloader.dataset.metainfo = {"classes": tuple(CLASS_NAMES)}
             cfg.train_dataloader.dataset.data_root = str(data_dir / "train")
             cfg.train_dataloader.dataset.ann_file = "_annotations.coco.json"
             cfg.train_dataloader.dataset.data_prefix = {"img": ""}
             cfg.train_dataloader.batch_size = config.batch_size
-            cfg.train_dataloader.num_workers = 2
-            cfg.train_dataloader.persistent_workers = True
+            cfg.train_dataloader.num_workers = config.num_workers
+            cfg.train_dataloader.persistent_workers = persistent
 
             cfg.val_dataloader.dataset.type = "CocoDataset"
             cfg.val_dataloader.dataset.metainfo = {"classes": tuple(CLASS_NAMES)}
@@ -255,8 +248,8 @@ class CascadeRCNNTrainer:
             cfg.val_dataloader.dataset.ann_file = "_annotations.coco.json"
             cfg.val_dataloader.dataset.data_prefix = {"img": ""}
             cfg.val_dataloader.batch_size = config.batch_size
-            cfg.val_dataloader.num_workers = 2
-            cfg.val_dataloader.persistent_workers = True
+            cfg.val_dataloader.num_workers = config.num_workers
+            cfg.val_dataloader.persistent_workers = persistent
 
             cfg.val_evaluator = {
                 "type": "CocoMetric",
@@ -268,9 +261,7 @@ class CascadeRCNNTrainer:
             cfg.train_cfg = {"type": "EpochBasedTrainLoop", "max_epochs": config.epochs, "val_interval": 1}
             cfg.val_cfg = {"type": "ValLoop"}
 
-            # Multi-step LR schedule
-            step_1 = int(round(config.epochs * (16 / 24)))
-            step_2 = int(round(config.epochs * (22 / 24)))
+            milestones = _compute_multistep_milestones(config.epochs)
             cfg.param_scheduler = [
                 {"type": "LinearLR", "start_factor": 0.001, "by_epoch": False, "begin": 0, "end": 500},
                 {
@@ -278,7 +269,7 @@ class CascadeRCNNTrainer:
                     "begin": 0,
                     "end": config.epochs,
                     "by_epoch": True,
-                    "milestones": [step_1, step_2],
+                    "milestones": milestones,
                     "gamma": 0.1,
                 },
             ]
@@ -311,18 +302,17 @@ class CascadeRCNNTrainer:
 
             cfg.default_hooks.checkpoint = {
                 "type": "CheckpointHook",
-                "interval": 1,
-                "max_keep_ckpts": config.epochs,
+                "interval": max(config.epochs, 1),
+                "max_keep_ckpts": 1,
                 "save_best": "coco/bbox_mAP",
                 "rule": "greater",
             }
-            cfg.default_hooks.logger = {"type": "LoggerHook", "interval": 10}
+            cfg.default_hooks.logger = {"type": "LoggerHook", "interval": 20}
 
             runner = Runner.from_cfg(cfg)
 
             metrics_hook = EpochMetricsHook(
                 out_dir=out_dir,
-                checkpoints_dir=checkpoints_dir,
                 history=history,
                 shared_state=shared_state,
                 pbar=pbar,
@@ -336,16 +326,14 @@ class CascadeRCNNTrainer:
 
             total_time = time.time() - start_time
 
-            # Fail closed: only the mAP-tracked best_coco file may become the
-            # evaluated model. Falling back to a plain best or the last epoch
-            # file would silently evaluate a non-best model.
             best_coco = sorted(out_dir.glob("best_coco_bbox_mAP_*.pth"), key=lambda p: p.name)
             if len(best_coco) > 1:
                 raise FileNotFoundError(f"Ambiguous best checkpoints in {out_dir}: {[p.name for p in best_coco]}")
             if not best_coco:
                 present = sorted(p.name for p in out_dir.glob("*.pth"))
                 raise FileNotFoundError(
-                    f"Cascade R-CNN training completed, but no mAP-tracked checkpoint (best_coco_bbox_mAP_*.pth) was found in {out_dir} (present: {present})"
+                    f"Cascade R-CNN training completed, but no mAP-tracked checkpoint (best_coco_bbox_mAP_*.pth) "
+                    f"was found in {out_dir} (present: {present})"
                 )
             best = best_coco[0]
 
@@ -356,6 +344,12 @@ class CascadeRCNNTrainer:
                 target_epochs=config.epochs,
                 history=history,
                 best_checkpoint=best,
+                seed=config.seed,
+                train_image_count=train_image_count,
+                batch_size=config.batch_size,
+                checkpoint_selection_rule="validation coco/bbox_mAP (COCO AP@0.5:0.95)",
+                framework_online_augmentations=CASCADE_FRAMEWORK_ONLINE_AUGMENTS,
+                extra_metadata={"lr_milestones": milestones, "class_weights": class_weights},
             )
 
             logger.info("cascade_rcnn_train_complete", checkpoint=str(out_dir / "best.pt"))
@@ -363,23 +357,15 @@ class CascadeRCNNTrainer:
 
         return run_cached_step(
             step_name="train_cascade_rcnn",
-            target_path=output_dir,
+            target_path=output_dir / "summary_report.json",
             fn=_do_train,
             force=force,
+            loader=lambda p: p.parent / "best.pt",
             fingerprint=config_fingerprint(config),
         )
 
     def export(self, checkpoint: Path, output_dir: Path, format: str = "onnx") -> Path:
-        """Export Cascade R-CNN model.
-
-        Args:
-            checkpoint: Path to ``.pth`` weights.
-            output_dir: Where to save exported file.
-            format: Target export format.
-
-        Returns:
-            Path to exported model.
-        """
+        """Export Cascade R-CNN model."""
         output_dir.mkdir(parents=True, exist_ok=True)
         logger.info("cascade_rcnn_export_stub", checkpoint=str(checkpoint), format=format)
         return output_dir / f"model.{format}"

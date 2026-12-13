@@ -3,7 +3,7 @@
 Usage:
     uv run python -m src
     uv run python -m src --only s1_prepare s2_augments
-    uv run python -m src --s1_prepare.download.force_redownload true
+    uv run python -m src --s3_train seeds=42,43,44
     uv run python -m src --log_level DEBUG
 """
 
@@ -67,11 +67,27 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _parse_section_flags(section: str, raw_flags: list[str] | None) -> dict[str, Any]:
-    """Parse ``key=value`` pairs from a section's REMAINDER args into a dict.
+def _coerce_scalar(raw: str) -> Any:
+    """Coerce a CLI scalar token to bool, int, float, or str."""
+    low = raw.lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    try:
+        return int(raw)
+    except ValueError:
+        try:
+            return float(raw)
+        except ValueError:
+            return raw
 
-    Converts ``--s1_prepare download.force_redownload=true split.seed=100``
-    into ``{"download": {"force_redownload": True}, "split": {"seed": 100}}``.
+
+def _parse_section_flags(section: str, raw_flags: list[str] | None) -> dict[str, Any]:
+    """Parse ``key=value`` pairs from a section's args into a nested dict.
+
+    Supports scalar overrides and comma-separated lists (including int lists such
+    as ``seeds=42,43,44``). Raises ``ValueError`` on malformed tokens.
     """
     if not raw_flags:
         return {}
@@ -79,23 +95,14 @@ def _parse_section_flags(section: str, raw_flags: list[str] | None) -> dict[str,
     overrides: dict[str, Any] = {}
     for token in raw_flags:
         if "=" not in token:
-            continue
+            raise ValueError(f"Invalid override for --{section}: {token!r} (expected key=value)")
         key, value = token.split("=", 1)
         parts = key.split(".")
 
-        coerced: Any = value
-        if value.lower() in ("true", "yes"):
-            coerced = True
-        elif value.lower() in ("false", "no"):
-            coerced = False
+        if "," in value:
+            coerced: Any = [_coerce_scalar(v.strip()) for v in value.split(",") if v.strip()]
         else:
-            try:
-                coerced = int(value)
-            except ValueError:
-                try:
-                    coerced = float(value)
-                except ValueError:
-                    coerced = [v.strip() for v in value.split(",")] if "," in value else value
+            coerced = _coerce_scalar(value)
 
         d = overrides
         for part in parts[:-1]:
@@ -105,22 +112,39 @@ def _parse_section_flags(section: str, raw_flags: list[str] | None) -> dict[str,
     return overrides
 
 
+def _coerce_for_target(target_val: Any, incoming: Any) -> Any:
+    """Coerce an override value to match the container type of ``target_val``."""
+    if isinstance(target_val, list):
+        if isinstance(incoming, list):
+            if target_val and isinstance(target_val[0], int):
+                return [int(item) for item in incoming]
+            return incoming
+        if isinstance(incoming, int) and target_val and isinstance(target_val[0], int):
+            return [incoming]
+        if isinstance(incoming, str):
+            items = [item.strip() for item in incoming.split(",") if item.strip()]
+            if target_val and isinstance(target_val[0], int):
+                return [int(item) for item in items]
+            return items
+        return [incoming]
+    return incoming
+
+
 def _apply_overrides(config: PipelineConfig, section: str, overrides: dict[str, Any]) -> None:
-    """Deep-merge overrides into a section of the config."""
+    """Deep-merge overrides into a section of the config with strict field validation."""
     section_model = getattr(config, section)
     for key, value in overrides.items():
-        if isinstance(value, dict) and hasattr(getattr(section_model, key), "model_dump"):
-            nested = getattr(section_model, key)
+        if not hasattr(section_model, key):
+            raise AttributeError(f"Unknown config field {key!r} on section {section!r}")
+        current = getattr(section_model, key)
+        if isinstance(value, dict) and hasattr(current, "model_dump"):
             for k, v in value.items():
-                target_val = getattr(nested, k, None)
-                if isinstance(target_val, list) and isinstance(v, str):
-                    v = [item.strip() for item in v.split(",")]
-                setattr(nested, k, v)
+                if not hasattr(current, k):
+                    raise AttributeError(f"Unknown config field {k!r} on {section}.{key}")
+                target_val = getattr(current, k)
+                setattr(current, k, _coerce_for_target(target_val, v))
         else:
-            target_val = getattr(section_model, key, None)
-            if isinstance(target_val, list) and isinstance(value, str):
-                value = [item.strip() for item in value.split(",")]
-            setattr(section_model, key, value)
+            setattr(section_model, key, _coerce_for_target(current, value))
 
 
 def _run_section(section: str, config: PipelineConfig) -> None:
