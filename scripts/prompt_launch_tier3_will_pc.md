@@ -1,6 +1,6 @@
-# Prompt: Launch Tier 3 Training on `root@will-pc`
+# Prompt: Launch Tier 3 Training on `root@will-pc` (Two ~50/50 Sessions)
 
-You are launching the revised Tier 3 wood-defect detection benchmark on the remote host `root@will-pc` from this local repository. Your goal is to explore the remote host first, sync only the updated setup cleanly, keep the run resilient to SSH disconnects and this local PC powering off, launch the full pipeline, wait until initialization finishes, and verify active GPU training has started before exiting.
+You are launching the revised Tier 3 wood-defect detection benchmark on the remote host `root@will-pc` from this local repository. The run is split cleanly into **two separate ~7–7.5 hour sessions** (Part 1 and Part 2) at completed `(model, aug, seed)` boundaries so neither session is ever interrupted mid-run. Your goal is to explore the remote host first, sync only the updated setup cleanly, prepare both resilient detached runner scripts (surviving SSH disconnects and this local PC powering off), launch **Part 1** now, wait until initialization finishes, and verify active GPU training has started before exiting. *(Later, when ready for Part 2, follow Step 6 without erasing `partials/`.)*
 
 ### Rules & Safety
 - Do NOT rely on `git pull` on `will-pc`. Use `rsync`.
@@ -66,19 +66,62 @@ From this local machine, rsync the updated repository code and config to the dis
    ```
    Confirm zero failures before burning GPU hours.
 
-### Step 4 — Launch detached, suspend-inhibited full Tier 3 pipeline
-1. Double-check `systemd-inhibit --list` and make sure logind will not kill user sessions on disconnect.
-2. Create a named `tmux` session (`tier3`) that runs the pipeline wrapped in `systemd-inhibit` so `will-pc` cannot sleep/suspend/hibernate/lid-switch-suspend while the pipeline runs, logging everything to `partials/tier3_fullrun.log`:
+### Step 4 — Prepare & launch Part 1 in a detached, suspend-inhibited `tmux` session
+To make the run completely resilient to SSH disconnects, network drops, and this local PC powering off:
+1. Double-check `systemd-inhibit --list`, `systemctl status sleep.target suspend.target hibernate.target`, and `/etc/systemd/logind.conf` (`KillUserProcesses` must not kill detached processes on logout; if `KillUserProcesses=yes`, run `loginctl enable-linger root` or confirm `tmux` survives SSH exit).
+2. Create two reusable runner scripts inside `partials/` (avoiding nested-quote bugs in `tmux`, keeping unbuffered logs in `partials/tier3_fullrun.log`, and writing an explicit exit status marker so you can verify completion cleanly after reconnecting):
+   - **`partials/run_tier3_part1.sh` (~7.4 h: `s1_prepare`, `s2_augments`, and 20 training runs — full `seed_42` 3×4 matrix + `seed_43` `rf_detr,yolo26`):**
+     ```bash
+     cat <<'EOF' > partials/run_tier3_part1.sh
+     #!/usr/bin/env bash
+     set -euo pipefail
+     export PYTHONUNBUFFERED=1
+     LOG="partials/tier3_fullrun.log"
+     STATUS="partials/tier3_part1.status"
+     echo "RUNNING $(date -Is)" > "$STATUS"
+     trap 'rc=$?; echo "EXIT=$rc $(date -Is)" > "$STATUS"; echo "=== END PART 1 (EXIT=$rc) $(date -Is) ===" | tee -a "$LOG"' EXIT
+     {
+       echo "=== START PART 1 $(date -Is) ==="
+       uv run python -m src --only s1_prepare s2_augments
+       uv run python -m src --only s3_train --s3_train seeds=42
+       uv run python -m src --only s3_train --s3_train seeds=43 models=rf_detr,yolo26
+       echo "=== DONE PART 1 $(date -Is) ==="
+     } 2>&1 | tee -a "$LOG"
+     EOF
+     chmod +x partials/run_tier3_part1.sh
+     ```
+   - **`partials/run_tier3_part2.sh` (~7.2 h: remaining 16 training runs + `s4_evaluate` + `s5_analysis`):**
+     ```bash
+     cat <<'EOF' > partials/run_tier3_part2.sh
+     #!/usr/bin/env bash
+     set -euo pipefail
+     export PYTHONUNBUFFERED=1
+     LOG="partials/tier3_fullrun.log"
+     STATUS="partials/tier3_part2.status"
+     echo "RUNNING $(date -Is)" > "$STATUS"
+     trap 'rc=$?; echo "EXIT=$rc $(date -Is)" > "$STATUS"; echo "=== END PART 2 (EXIT=$rc) $(date -Is) ===" | tee -a "$LOG"' EXIT
+     {
+       echo "=== START PART 2 $(date -Is) ==="
+       uv run python -m src --only s3_train --s3_train seeds=43 models=cascade_rcnn
+       uv run python -m src --only s3_train --s3_train seeds=44
+       uv run python -m src --only s4_evaluate s5_analysis
+       echo "=== DONE $(date -Is) ==="
+     } 2>&1 | tee -a "$LOG"
+     EOF
+     chmod +x partials/run_tier3_part2.sh
+     ```
+   *(If `will-pc` requires a Nix dev shell, wrap the `uv run ...` lines with `nix develop -c ...`. If `systemd-inhibit` is unavailable or fails inside that context, explain why and configure the safest non-destructive alternative, e.g., `tmux` + verifying sleep targets are masked/inactive.)*
+   *(Do **NOT** interrupt a running session with `timeout` or Ctrl-C; if a session ever stops unexpectedly, simply re-running the same script automatically skips completed `(model, aug, seed)` runs via `summary_report.json` caching.)*
+3. Launch **Part 1** inside a detached `tmux` session (`tier3-part1`) wrapped in `systemd-inhibit`:
    ```bash
-   tmux new-session -d -s tier3 '
-     cd "<REMOTE_PROJECT_DIR>" &&
-     mkdir -p partials &&
-     systemd-inhibit --what=sleep:idle:handle-lid-switch:handle-suspend-key --who="tier3-benchmark" --why="Running 3x4x3 wood defect detection training" \
-       bash -lc "set -euo pipefail; exec > >(tee -a partials/tier3_fullrun.log) 2>&1; echo \"=== START $(date -Is) ===\"; uv run python -m src; echo \"=== DONE $(date -Is) ===\""
-   '
+   tmux new-session -d -s tier3-part1 "cd '<REMOTE_PROJECT_DIR>' && systemd-inhibit --what=sleep:idle:handle-lid-switch:handle-suspend-key --who='tier3-benchmark-p1' --why='Running Tier 3 Part 1 (s1+s2+20 runs)' bash partials/run_tier3_part1.sh"
    ```
-   (If `will-pc` uses a Nix dev shell or requires `nix develop -c ...`, wrap `uv run python -m src` accordingly. If `systemd-inhibit` is unavailable or fails inside that context, explain why and configure the safest non-destructive alternative, e.g., `tmux` + verifying sleep targets.)
-3. Confirm the `tmux` session survives detaching and that `systemd-inhibit --list` shows the active `tier3-benchmark` lock.
+   *(If you are only preparing Part 1 now, do NOT launch Part 2 yet.)*
+4. Verify disconnect resilience before trusting the session:
+   - Confirm `tmux has-session -t tier3-part1` succeeds.
+   - Confirm `systemd-inhibit --list` shows the active `tier3-benchmark-p1` lock.
+   - Test/verify `partials/tier3_part1.status` reads `RUNNING ...` and `partials/tier3_fullrun.log` is actively receiving output.
+   - Remember: SSH can now be closed and this local PC can be powered off safely — all processes run inside the remote `tmux` server under `systemd-inhibit` and log directly to disk.
 
 ### Step 5 — Wait for initialization & verify active GPU training
 Do NOT disconnect immediately after launching. Poll periodically (every 30–60 s) until `s1_prepare`, `s2_augments`, and the start of `s3_train` complete cleanly, then verify all of the following:
@@ -92,11 +135,26 @@ Do NOT disconnect immediately after launching. Poll periodically (every 30–60 
 3. **`s3_train` active training verified:**
    - Confirm `partials/tier3_fullrun.log` shows the first `(model, aug, seed)` training run actively progressing (dataloader started, loss/step or epoch progress updating, no tracebacks or OOMs).
    - Run `nvidia-smi` and confirm the Python training process is actively using the GPU (nonzero GPU utilization and VRAM allocated).
-   - Confirm `tmux has-session -t tier3` succeeds and `systemd-inhibit --list` still holds the sleep lock.
+   - Confirm `tmux has-session -t tier3-part1` succeeds and `systemd-inhibit --list` still holds the `tier3-benchmark-p1` sleep lock.
    - Check `df -h .` and note current disk usage.
-4. Once verified, leave the `tmux` session running untouched and return a concise summary with:
+4. Once verified, leave the `tier3-part1` `tmux` session running untouched (safe to close SSH and power off this local host) and return a concise summary with:
    - Remote project path, which old `partials/` entries were kept vs. erased, and disk free before/after (`df -h`)
    - What was reused vs. synced/installed
    - `leakage_audit.json` key counts & `harmonization_manifest.json` verification
-   - Currently active model/aug/seed, GPU VRAM/util from `nvidia-smi`, and estimated completion window
-   - Exact command to re-attach/check progress later (`ssh root@will-pc -t "tmux attach -t tier3"` or tail `partials/tier3_fullrun.log`).
+   - Currently active model/aug/seed, GPU VRAM/util from `nvidia-smi`, and estimated completion window for Part 1 (~7.4 h)
+   - Exact commands to check status/re-attach later (`ssh root@will-pc 'cat <REMOTE_PROJECT_DIR>/partials/tier3_part1.status && tail -n 30 <REMOTE_PROJECT_DIR>/partials/tier3_fullrun.log'` or `ssh root@will-pc -t 'tmux attach -t tier3-part1'`).
+
+### Step 6 — Later: Verify Part 1 & Launch Part 2 (~7.2 h)
+When you return for the second session (do **NOT** erase `partials/` — keep all Part 1 outputs!):
+1. Verify Part 1 completed cleanly and the GPU is idle:
+   - `cat partials/tier3_part1.status` shows `EXIT=0 ...` and `partials/tier3_fullrun.log` contains `=== DONE PART 1 ... ===`.
+   - `tmux has-session -t tier3-part1` is gone (or exited) and `nvidia-smi` shows no lingering training PID.
+   - Count completed runs: `find partials/s3_train -name summary_report.json | wc -l` equals **20** (full `seed_42` 3×4 matrix + `seed_43` `rf_detr` & `yolo26`).
+   - Quick sanity check on `partials/s3_train/*/baseline/seed_42/summary_report.json` (metrics, early stopping, realized wall-clock times) and `df -h .` / `du -sh partials/*`.
+2. Launch **Part 2** in a fresh detached, suspend-inhibited `tmux` session (`tier3-part2`):
+   ```bash
+   tmux new-session -d -s tier3-part2 "cd '<REMOTE_PROJECT_DIR>' && systemd-inhibit --what=sleep:idle:handle-lid-switch:handle-suspend-key --who='tier3-benchmark-p2' --why='Running Tier 3 Part 2 (16 runs+s4+s5)' bash partials/run_tier3_part2.sh"
+   ```
+   *(If disk space is extremely tight before Part 2, check free space first: expect another ~3–6 GB of best-only checkpoints across the remaining 16 runs.)*
+3. Confirm `tmux has-session -t tier3-part2`, `systemd-inhibit --list` shows `tier3-benchmark-p2`, `partials/tier3_part2.status` reads `RUNNING ...`, and `nvidia-smi` shows active GPU training for `cascade_rcnn` `seed_43` before closing SSH / powering off this local host.
+4. Once `partials/tier3_part2.status` shows `EXIT=0 ...` and `partials/tier3_fullrun.log` ends with `=== DONE ... ===` (36 `summary_report.json` files + `s4_evaluate` + `s5_analysis`), proceed with `scripts/prompt_retrieve_tier3_will_pc.md`.
