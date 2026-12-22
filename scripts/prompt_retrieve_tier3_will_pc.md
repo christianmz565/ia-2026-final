@@ -1,6 +1,6 @@
 # Prompt: Retrieve Non-Replicable Tier 3 Results from `root@will-pc`
 
-Retrieve the completed Tier 3 benchmark results from `root@will-pc` back into this local repository (`/home/cricro/store/projects/ia-2026-final`), transferring ONLY the compact artifacts that cannot be replicated on this CPU-only host (or that are needed to guarantee exact ID/result parity without copying multi-GB model weights, full augmented image trees, or raw datasets).
+Retrieve the completed Tier 3 benchmark results from `root@will-pc` back into this local repository, transferring ONLY the compact artifacts that cannot be replicated on this CPU-only host (or that are needed to guarantee exact ID/result parity without copying multi-GB model weights, full augmented image trees, or raw datasets).
 
 ### Rules
 - Verify the run actually finished cleanly before copying anything (do not pull half-written files).
@@ -24,7 +24,7 @@ SSH into `root@will-pc`, locate the project directory, and check:
 3. Inspect total transfer size before copying (`du -sh` of the exact files listed in Step 2).
 
 ### Step 2 — Retrieve only non-replicable & parity-critical artifacts
-Transfer with `rsync -az --relative` from `<REMOTE_PROJECT_DIR>/./` into `/home/cricro/store/projects/ia-2026-final/`:
+Transfer with `rsync -az --relative` from `<REMOTE_PROJECT_DIR>/./` into this dir:
 1. **Run provenance & split manifests (tiny, guarantees exact ID parity with predictions):**
    - `manifests/split_manifest.csv`
    - `partials/tier3_fullrun.log`
