@@ -352,6 +352,21 @@ class CascadeRCNNTrainer:
                 extra_metadata={"lr_milestones": milestones, "class_weights": class_weights},
             )
 
+            # Prune non-best periodic epoch checkpoints (keep only best_coco_bbox_mAP_*.pth)
+            best_resolved = best.resolve()
+            pruned_files = 0
+            freed_bytes = 0
+            for epoch_ckpt in sorted(out_dir.glob("epoch_*.pth")):
+                if epoch_ckpt.resolve() != best_resolved:
+                    freed_bytes += epoch_ckpt.stat().st_size
+                    epoch_ckpt.unlink()
+                    pruned_files += 1
+            last_ckpt_marker = out_dir / "last_checkpoint"
+            if last_ckpt_marker.exists():
+                last_ckpt_marker.unlink()
+            if pruned_files:
+                logger.info("cascade_rcnn_epoch_checkpoints_pruned", pruned_files=pruned_files, freed_bytes=freed_bytes)
+
             logger.info("cascade_rcnn_train_complete", checkpoint=str(out_dir / "best.pt"))
             return out_dir / "best.pt"
 

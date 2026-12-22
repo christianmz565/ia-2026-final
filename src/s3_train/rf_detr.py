@@ -469,9 +469,22 @@ class RFDETRTrainer:
                 },
             )
 
-            # Prune any intermediate numbered checkpoint files if written
-            for numbered_ckpt in sorted(out_dir.glob("checkpoint[0-9]*.pth")):
-                numbered_ckpt.unlink()
+            # Prune non-selected checkpoints (full optimizer/EMA states are ~511 MiB each)
+            best_resolved = best.resolve()
+            prune_candidates = (
+                list(out_dir.glob("checkpoint[0-9]*.pth"))
+                + list(out_dir.glob("checkpoint_best_*.pth"))
+                + [out_dir / "checkpoint.pth"]
+            )
+            pruned_files = 0
+            freed_bytes = 0
+            for ckpt_path in sorted(set(prune_candidates)):
+                if ckpt_path.exists() and ckpt_path.resolve() != best_resolved:
+                    freed_bytes += ckpt_path.stat().st_size
+                    ckpt_path.unlink()
+                    pruned_files += 1
+            if pruned_files:
+                logger.info("rf_detr_non_best_checkpoints_pruned", pruned_files=pruned_files, freed_bytes=freed_bytes)
 
             logger.info("rf_detr_train_complete", checkpoint=str(out_dir / "best.pt"))
             return out_dir / "best.pt"

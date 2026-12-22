@@ -232,6 +232,13 @@ class YOLO26Trainer:
                 extra_metadata={"cache_mode": config.cache, "class_weights": class_weights},
             )
 
+            # Prune last.pt after best.pt is verified and symlinked
+            last_weights = out_dir / "weights" / "last.pt"
+            if last_weights.exists() and last_weights.resolve() != best_weights.resolve():
+                freed_bytes = last_weights.stat().st_size
+                last_weights.unlink()
+                logger.info("yolo26_last_checkpoint_pruned", freed_bytes=freed_bytes)
+
             logger.info("yolo26_train_complete", checkpoint=str(out_dir / "best.pt"))
             return out_dir / "best.pt"
 
